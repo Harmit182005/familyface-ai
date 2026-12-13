@@ -10,7 +10,7 @@ RUN npm run build
 
 # ---- 2. Python API + face recognition
 FROM python:3.13-slim
-ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 FAMILYFACE_DATA_DIR=/data
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 FAMILYFACE_DATA_DIR=/data MALLOC_ARENA_MAX=2
 RUN apt-get update \
  && apt-get install -y --no-install-recommends libglib2.0-0 curl sqlite3 \
  && rm -rf /var/lib/apt/lists/*

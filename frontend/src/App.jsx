@@ -151,8 +151,7 @@ export default function App() {
 function Logo() {
   return (
     <div className="logo">
-      <svg viewBox="0 0 32 32" width="30" height="30"><circle cx="16" cy="16" r="15" fill="var(--accent)" /><circle cx="11" cy="13" r="2" fill="#fff" /><circle cx="21" cy="13" r="2" fill="#fff" /><path d="M10 20q6 5 12 0" stroke="#fff" strokeWidth="2" fill="none" strokeLinecap="round" /></svg>
-      <span>FamilyFace <b>AI</b></span>
+            <img src="/file_000000000a148211a6e6c2a771cb6f38.png" alt="Navchandi Yagna" style={{ width: '100%', maxWidth: 200, height: 'auto', display: 'block' }} />
     </div>
   )
 }

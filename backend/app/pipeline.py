@@ -100,6 +100,17 @@ def _index_drive(folder_id: str):
     return rows
 
 
+def _trim_memory():
+    """Hand freed memory back to the OS so the small free server doesn't creep up to its limit."""
+    import ctypes
+    import gc
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
 def _fetch(photo) -> bytes:
     if photo["source"] == "local":
         return Path(photo["source_id"]).read_bytes()
@@ -155,7 +166,12 @@ def process_video(photo):
             ok, bgr = cap.read()
             if not ok:
                 continue
+            big = max(bgr.shape[:2])
+            if big > config.DETECT_MAX_SIDE:  # shrink a (possibly 4K) frame right away to save memory
+                k = config.DETECT_MAX_SIDE / big
+                bgr = cv2.resize(bgr, (int(bgr.shape[1] * k), int(bgr.shape[0] * k)), interpolation=cv2.INTER_AREA)
             img = Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+            del bgr
             img.thumbnail((config.DETECT_MAX_SIDE, config.DETECT_MAX_SIDE), Image.LANCZOS)
             frames.append((img, faces.analyze(images.to_bgr(img))))
         W, H = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
@@ -362,6 +378,7 @@ def scan(source: str, location: str, full: bool = False):
                 with db.tx() as c:
                     c.execute("UPDATE photos SET status='error', error=? WHERE id=?", (str(e)[:500], p["id"]))
             job.update(done=i, errors=errors, message=f"Analysed {p['name']}")
+            _trim_memory()
             if job.cancelled:
                 for f in futs:
                     f.cancel()

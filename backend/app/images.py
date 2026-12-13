@@ -14,7 +14,7 @@ try:  # optional HEIC support (iPhone photos)
 except Exception:
     pass
 
-Image.MAX_IMAGE_PIXELS = 200_000_000
+Image.MAX_IMAGE_PIXELS = 50_000_000  # bigger images are skipped instead of crashing the small server
 
 
 def cache_path(photo_id: int, kind: str):

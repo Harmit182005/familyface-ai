@@ -1,0 +1,25 @@
+# Private family photos and database
+backend/data/
+*.db
+*.db-wal
+*.db-shm
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Node
+node_modules/
+.next/
+dist/
+build/
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# System
+.DS_Store

@@ -137,11 +137,14 @@ def process_video(photo):
     from PIL import Image
     tmp = None
     path = photo["source_id"]
-    if photo["source"] != "local":
-        tmp = tempfile.NamedTemporaryFile(suffix=Path(photo["name"]).suffix, delete=False)
-        tmp.write(_fetch(photo)); tmp.close()
-        path = tmp.name
     try:
+        if photo["source"] != "local":
+            tmp = tempfile.NamedTemporaryFile(suffix=Path(photo["name"]).suffix, delete=False)
+            try:
+                drive.download_to(photo["source_id"], tmp)  # streamed to disk, never held in memory
+            finally:
+                tmp.close()
+            path = tmp.name
         cap = cv2.VideoCapture(path)
         if not cap.isOpened():
             raise ValueError("Video can't be read")

@@ -1,0 +1,32 @@
+# Run on the server:  docker compose up -d --build
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      FAMILYFACE_DATA_DIR: /data
+      GOOGLE_CLIENT_SECRETS: /data/client_secret.json   # optional: put the Google OAuth file there to enable Drive
+    volumes:
+      - /srv/familyface/data:/data              # database, previews, face data (keep backups of this)
+      - /srv/familyface/photos:/photos:ro       # your original photos and videos (read-only)
+    expose:
+      - "8000"                                  # only Caddy can reach the app
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on: [app]
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      DOMAIN: ${DOMAIN}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data                        # HTTPS certificates
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:

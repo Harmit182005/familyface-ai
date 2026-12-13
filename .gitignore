@@ -1,25 +1,85 @@
-# Private family photos and database
+
+# Dependencies
+node_modules/
+.venv/
+venv/
+__pycache__/
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Build files
+dist/
+build/
+.next/
+
+# Node dependencies
+node_modules/
+
+# Python environments
+.venv/
+venv/
+env/
+__pycache__/
+
+# Environment secrets
+.env
+.env.*
+!.env.example
+
+# Build folders
+dist/
+build/
+.next/
+.cache/
+
+# Python files
+*.pyc
+
+# Logs
+*.log
+
+# Mac files
+.DS_Store
+
+# Temporary files
+tmp/
+temp/
+
+# Python
+*.pyc
+*.pyo
+
+# System files
+.DS_Store
+
+# Logs
+*.log
+
+
+# FamilyFace private photo data
 backend/data/
 *.db
 *.db-wal
 *.db-shm
 
-# Python
+# Python environments
 .venv/
 venv/
 __pycache__/
-*.pyc
 
-# Node
+# Node dependencies
 node_modules/
-.next/
-dist/
-build/
 
 # Secrets
 .env
 .env.*
 !.env.example
 
-# System
+# Build files
+dist/
+build/
+.next/
 .DS_Store

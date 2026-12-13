@@ -1,0 +1,18 @@
+# Caddy gets and renews a free HTTPS certificate (Let's Encrypt) for $DOMAIN automatically.
+{$DOMAIN} {
+	# compress pages and data, not photos/videos (they are already compressed)
+	@text header Content-Type text/* application/json application/javascript image/svg+xml
+	encode @text zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		Referrer-Policy same-origin
+		X-Frame-Options DENY
+		-Server
+	}
+
+	reverse_proxy app:8000 {
+		flush_interval -1   # stream big ZIP downloads straight to the browser
+	}
+}

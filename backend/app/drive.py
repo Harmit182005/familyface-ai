@@ -1,0 +1,233 @@
+"""Google OAuth + Google Drive: listing photos, downloading them, and building per-person folders of shortcuts.
+
+Per-person folders hold Drive *shortcuts* to the original file, so a group photo appears in every
+member's folder without the image ever being copied.
+"""
+import io
+import json
+import os
+import re
+import secrets
+import threading
+import time
+
+from . import config, db
+
+FOLDER_MIME = "application/vnd.google-apps.folder"
+SHORTCUT_MIME = "application/vnd.google-apps.shortcut"
+
+if config.PUBLIC_URL.startswith("http://localhost") or config.PUBLIC_URL.startswith("http://127.0.0.1"):
+    os.environ.setdefault("OAUTHLIB_INSECURE_TRANSPORT", "1")  # OAuth over plain http is fine on localhost
+os.environ.setdefault("OAUTHLIB_RELAX_TOKEN_SCOPE", "1")
+
+_pending: dict[str, dict] = {}   # oauth state -> {verifier, ts}
+_local = threading.local()
+
+
+def configured() -> bool:
+    return config.CLIENT_SECRETS_FILE.exists()
+
+
+def _flow(state=None):
+    from google_auth_oauthlib.flow import Flow
+    return Flow.from_client_secrets_file(str(config.CLIENT_SECRETS_FILE), scopes=config.GOOGLE_SCOPES,
+                                         redirect_uri=config.OAUTH_REDIRECT_URI, state=state)
+
+
+def auth_url() -> str:
+    flow = _flow()
+    verifier = secrets.token_urlsafe(64)
+    flow.code_verifier = verifier
+    url, state = flow.authorization_url(access_type="offline", prompt="consent", include_granted_scopes="true")
+    now = time.time()
+    for k in [k for k, v in _pending.items() if now - v["ts"] > 900]:
+        _pending.pop(k, None)
+    _pending[state] = {"verifier": verifier, "ts": now}
+    return url
+
+
+def finish_auth(state: str, authorization_response: str) -> dict:
+    p = _pending.pop(state, None)
+    if not p:
+        raise ValueError("Unknown or expired sign-in attempt, please try again.")
+    flow = _flow(state)
+    flow.code_verifier = p["verifier"]
+    flow.fetch_token(authorization_response=authorization_response)
+    creds = flow.credentials
+    db.set_setting("google_token", creds.to_json())
+    _local.__dict__.clear()
+    info = _service("oauth2", "v2").userinfo().get().execute()
+    user = {"email": info.get("email"), "name": info.get("name"), "picture": info.get("picture")}
+    db.set_setting("google_user", json.dumps(user))
+    return user
+
+
+def credentials():
+    raw = db.get_setting("google_token")
+    if not raw:
+        return None
+    from google.oauth2.credentials import Credentials
+    from google.auth.transport.requests import Request
+    creds = Credentials.from_authorized_user_info(json.loads(raw), config.GOOGLE_SCOPES)
+    if not creds.valid and creds.refresh_token:
+        creds.refresh(Request())
+        db.set_setting("google_token", creds.to_json())
+    return creds
+
+
+def user():
+    raw = db.get_setting("google_user")
+    return json.loads(raw) if raw else None
+
+
+def disconnect():
+    raw = db.get_setting("google_token")
+    if raw:
+        try:
+            import requests
+            tok = json.loads(raw).get("refresh_token") or json.loads(raw).get("token")
+            requests.post("https://oauth2.googleapis.com/revoke", params={"token": tok}, timeout=10)
+        except Exception:
+            pass
+    db.set_setting("google_token", None)
+    db.set_setting("google_user", None)
+    _local.__dict__.clear()
+
+
+def _service(name="drive", version="v3"):
+    """googleapiclient objects are not thread-safe: keep one per thread."""
+    key = f"svc_{name}"
+    svc = getattr(_local, key, None)
+    if svc is None:
+        from googleapiclient.discovery import build
+        creds = credentials()
+        if not creds:
+            raise RuntimeError("Google Drive is not connected")
+        svc = build(name, version, credentials=creds, cache_discovery=False)
+        setattr(_local, key, svc)
+    return svc
+
+
+def parse_folder_id(text: str | None) -> str:
+    if not text:
+        return "root"
+    m = re.search(r"folders/([A-Za-z0-9_-]+)", text) or re.search(r"[?&]id=([A-Za-z0-9_-]+)", text)
+    return m.group(1) if m else text.strip()
+
+
+def folder_name(folder_id: str) -> str:
+    if folder_id == "root":
+        return "My Drive"
+    return _service().files().get(fileId=folder_id, fields="name", supportsAllDrives=True).execute()["name"]
+
+
+def list_images(folder_id: str, recursive=True):
+    """Yield image file dicts from a Drive folder (and its subfolders)."""
+    svc = _service()
+    stack, seen = [(folder_id, "")], set()
+    skip = set(filter(None, [db.get_setting("drive_output_folder_id")]))
+    while stack:
+        fid, path = stack.pop()
+        if fid in seen or fid in skip:
+            continue
+        seen.add(fid)
+        token = None
+        while True:
+            res = svc.files().list(
+                q=f"'{fid}' in parents and trashed=false and (mimeType contains 'image/' or mimeType contains 'video/' or mimeType='{FOLDER_MIME}')",
+                fields="nextPageToken, files(id,name,mimeType,size,imageMediaMetadata(time,width,height))",
+                pageSize=1000, pageToken=token, supportsAllDrives=True, includeItemsFromAllDrives=True,
+            ).execute()
+            for f in res.get("files", []):
+                if f["mimeType"] == FOLDER_MIME:
+                    if recursive:
+                        stack.append((f["id"], f"{path}/{f['name']}" if path else f["name"]))
+                else:
+                    f["folder"] = path
+                    yield f
+            token = res.get("nextPageToken")
+            if not token:
+                break
+
+
+def download(file_id: str) -> bytes:
+    from googleapiclient.http import MediaIoBaseDownload
+    req = _service().files().get_media(fileId=file_id, supportsAllDrives=True)
+    buf = io.BytesIO()
+    dl = MediaIoBaseDownload(buf, req, chunksize=8 * 1024 * 1024)
+    done = False
+    while not done:
+        _, done = dl.next_chunk(num_retries=3)
+    return buf.getvalue()
+
+
+# ---------- organising: one folder per person, filled with shortcuts ----------
+
+def _ensure_folder(name: str, parent: str, known_id: str | None = None) -> str:
+    svc = _service()
+    if known_id:
+        try:
+            f = svc.files().get(fileId=known_id, fields="id,trashed,name").execute()
+            if not f.get("trashed"):
+                if f["name"] != name:
+                    svc.files().update(fileId=known_id, body={"name": name}).execute()
+                return known_id
+        except Exception:
+            pass
+    safe = name.replace("\\", "\\\\").replace("'", "\\'")
+    res = svc.files().list(q=f"name='{safe}' and '{parent}' in parents and mimeType='{FOLDER_MIME}' and trashed=false",
+                           fields="files(id)").execute().get("files", [])
+    if res:
+        return res[0]["id"]
+    return svc.files().create(body={"name": name, "mimeType": FOLDER_MIME, "parents": [parent]}, fields="id").execute()["id"]
+
+
+def sync_people(progress=lambda msg: None) -> dict:
+    """Make Drive match the app: '<FamilyFace AI>/<Person>/' folders with a shortcut per photo of that person."""
+    from googleapiclient.errors import HttpError
+    svc = _service()
+    root = _ensure_folder(config.DRIVE_ROOT_FOLDER_NAME, "root", db.get_setting("drive_output_folder_id"))
+    db.set_setting("drive_output_folder_id", root)
+    created = removed = 0
+    people = db.q("SELECT * FROM persons ORDER BY name")
+    for p in people:
+        progress(f"Syncing {p['name']}")
+        folder = _ensure_folder(p["name"], root, p["drive_folder_id"])
+        if folder != p["drive_folder_id"]:
+            with db.tx() as c:
+                c.execute("UPDATE persons SET drive_folder_id=? WHERE id=?", (folder, p["id"]))
+            with db.tx() as c:  # folder was recreated: old shortcuts are gone
+                c.execute("DELETE FROM drive_links WHERE person_id=?", (p["id"],))
+        want = {r["id"]: r for r in db.q(
+            """SELECT DISTINCT ph.id, ph.source_id, ph.name FROM photos ph JOIN faces f ON f.photo_id=ph.id
+               WHERE ph.source='drive' AND f.person_id=? AND f.status IN ('auto','confirmed')""", (p["id"],))}
+        have = {r["photo_id"]: r["shortcut_id"] for r in db.q("SELECT * FROM drive_links WHERE person_id=?", (p["id"],))}
+        for photo_id in set(have) - set(want):
+            try:
+                svc.files().delete(fileId=have[photo_id]).execute()
+            except HttpError:
+                pass
+            with db.tx() as c:
+                c.execute("DELETE FROM drive_links WHERE person_id=? AND photo_id=?", (p["id"], photo_id))
+            removed += 1
+        for photo_id in set(want) - set(have):
+            ph = want[photo_id]
+            sc = svc.files().create(body={
+                "name": ph["name"], "mimeType": SHORTCUT_MIME, "parents": [folder],
+                "shortcutDetails": {"targetId": ph["source_id"]},
+            }, fields="id").execute()
+            with db.tx() as c:
+                c.execute("INSERT OR REPLACE INTO drive_links(person_id,photo_id,shortcut_id) VALUES(?,?,?)",
+                          (p["id"], photo_id, sc["id"]))
+            created += 1
+    return {"created": created, "removed": removed, "people": len(people), "folder_id": root,
+            "folder_url": f"https://drive.google.com/drive/folders/{root}"}
+
+
+def delete_person_folder(folder_id: str | None):
+    if not folder_id or not credentials():
+        return
+    try:
+        _service().files().update(fileId=folder_id, body={"trashed": True}).execute()
+    except Exception:
+        pass

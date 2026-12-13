@@ -151,7 +151,7 @@ export default function App() {
 function Logo() {
   return (
     <div className="logo">
-            <img src="/file_000000000a148211a6e6c2a771cb6f38.png" alt="Navchandi Yagna" style={{ width: '100%', maxWidth: 200, height: 'auto', display: 'block' }} />
+            <img src="/1797170687686_Glossy%20Hindu%20Yagna%20Kund%20Icon.png" alt="Navchandi Yagna" style={{ width: '100%', maxWidth: 140, height: 'auto', display: 'block' }} />
     </div>
   )
 }

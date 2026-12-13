@@ -150,8 +150,23 @@ def list_images(folder_id: str, recursive=True):
                 break
 
 
-def download(file_id: str) -> bytes:
+def _size(file_id: str) -> int:
+    try:
+        r = _service().files().get(fileId=file_id, fields="size", supportsAllDrives=True).execute()
+        return int(r.get("size") or 0)
+    except Exception:
+        return 0
+
+
+def _check_size(file_id: str, max_bytes: int):
+    size = _size(file_id)
+    if size > max_bytes:
+        raise ValueError(f"File too large ({size // (1024 * 1024)} MB), skipped to protect server memory")
+
+
+def download(file_id: str, max_bytes: int = 40 * 1024 * 1024) -> bytes:
     from googleapiclient.http import MediaIoBaseDownload
+    _check_size(file_id, max_bytes)
     req = _service().files().get_media(fileId=file_id, supportsAllDrives=True)
     buf = io.BytesIO()
     dl = MediaIoBaseDownload(buf, req, chunksize=8 * 1024 * 1024)
@@ -159,6 +174,17 @@ def download(file_id: str) -> bytes:
     while not done:
         _, done = dl.next_chunk(num_retries=3)
     return buf.getvalue()
+
+
+def download_to(file_id: str, fh, max_bytes: int = 400 * 1024 * 1024):
+    """Stream a Drive file straight into an open file (used for videos), so it never sits in memory."""
+    from googleapiclient.http import MediaIoBaseDownload
+    _check_size(file_id, max_bytes)
+    req = _service().files().get_media(fileId=file_id, supportsAllDrives=True)
+    dl = MediaIoBaseDownload(fh, req, chunksize=8 * 1024 * 1024)
+    done = False
+    while not done:
+        _, done = dl.next_chunk(num_retries=3)
 
 
 # ---------- organising: one folder per person, filled with shortcuts ----------

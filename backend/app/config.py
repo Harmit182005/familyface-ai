@@ -32,7 +32,7 @@ ALLOWED_EMAILS = {e.strip().lower() for e in os.environ.get("FAMILYFACE_ALLOWED_
 SECRET_KEY = os.environ.get("FAMILYFACE_SECRET_KEY", "")
 
 # Image processing
-DETECT_MAX_SIDE = 1600      # photos are downscaled to this before detection
+DETECT_MAX_SIDE = 1280      # photos are downscaled to this before detection
 PREVIEW_MAX_SIDE = 1600     # cached preview used by the UI and for face crops
 THUMB_MAX_SIDE = 420
 MIN_FACE_PX = 36            # faces smaller than this (in the detection image) are skipped

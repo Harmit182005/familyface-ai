@@ -3,6 +3,7 @@ import os
 import threading
 
 os.environ.setdefault("OPENCV_LOG_LEVEL", "ERROR")
+os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "threads;1")   # videos: one decoder thread (see process_video)
 
 import cv2
 import numpy as np

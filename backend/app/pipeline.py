@@ -150,6 +150,9 @@ _one_video = threading.Semaphore(1)       # videos are the heaviest: never two a
 
 def _guarded(photo):
     """Analyse one file, noting it in Drive first: if the server dies on it, the next restore knows which file it was."""
+    # logged before the work starts, so after a crash the log's last "starting" line names the file that caused it
+    print(f"[scan] starting {photo['name']} ({'video' if is_video(photo) else 'photo'}), memory {_rss_mb():.0f} MB",
+          flush=True)
     persist.photo_started(photo["id"])
     try:
         return _analyse(photo)
@@ -237,7 +240,9 @@ def process_video(photo):
             finally:
                 tmp.close()
             path = tmp.name
-        cap = cv2.VideoCapture(path)
+        # one decoder thread: by default FFmpeg starts one per CPU core it sees (16+ on Render's hosts), each holding
+        # full-size 4K frames -- measured ~600 MB for one 4K video vs ~140 MB with a single thread
+        cap = cv2.VideoCapture(path, cv2.CAP_FFMPEG, [cv2.CAP_PROP_N_THREADS, 1])
         if not cap.isOpened():
             raise ValueError("Video can't be read")
         n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 1

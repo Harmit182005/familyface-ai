@@ -11,7 +11,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import config, db, drive, faces, images, persist
+from . import analyser, config, db, drive, faces, images, persist
 
 recognize_lock = threading.Lock()
 
@@ -160,7 +160,12 @@ def _guarded(photo):
         persist.photo_finished(photo["id"])
 
 
+_helper = None   # an analyser.Analyser while a scan runs on a small server (analysis in a separate process)
+
+
 def _analyse(photo):
+    if _helper:
+        return _helper.analyse(photo, is_video(photo))
     soft = config.MEMORY_SOFT_MB
     if is_video(photo):
         with _one_video:
@@ -453,12 +458,29 @@ def scan(source: str, location: str, full: bool = False):
                    (source, persist.MAX_CRASHES))
     job.update(phase="detecting", total=len(pending), done=0,
                message=f"{len(rows)} photos found, {len(pending)} new to analyse")
-    errors = 0
-    n_faces = 0
+    global _helper
     limit = _memory_limit_mb()
     workers = worker_count()
-    print(f"[scan] {len(pending)} to analyse, {workers} at a time, memory {_rss_mb():.0f} MB of "
-          f"{f'{limit:.0f} MB' if limit else 'unknown limit'}", flush=True)
+    _helper = analyser.Analyser() if analyser.use_helper(limit) else None
+    if _helper:
+        workers = 1
+    print(f"[scan] {len(pending)} to analyse, {workers} at a time{' in a helper process' if _helper else ''}, "
+          f"memory {_rss_mb():.0f} MB of {f'{limit:.0f} MB' if limit else 'unknown limit'}", flush=True)
+    try:
+        n_faces, errors = _run(pending, workers, limit)
+    finally:
+        if _helper:
+            _helper.stop()
+            _helper = None
+    job.update(phase="recognizing", message="Matching and grouping faces…")
+    stats = recognize()
+    return {"photos_found": len(rows), "analysed": len(pending), "faces_found": n_faces, "errors": errors,
+            "relinked": relinked, "removed": removed, "replaced": replaced, **stats}
+
+
+def _run(pending, workers, limit):
+    errors = 0
+    n_faces = 0
     with ThreadPoolExecutor(max_workers=workers) as ex:
         futs = {ex.submit(_guarded, p): p for p in pending}
         for i, fut in enumerate(as_completed(futs), 1):
@@ -467,23 +489,24 @@ def scan(source: str, location: str, full: bool = False):
                 n_faces += fut.result()
             except Exception as e:
                 errors += 1
+                # a file that needed more memory than the helper may have would only fail again: skip it like a crash
+                crashes = persist.MAX_CRASHES if isinstance(e, analyser.HelperDied) else 0
                 with db.tx() as c:
-                    c.execute("UPDATE photos SET status='error', error=? WHERE id=?", (str(e)[:500], p["id"]))
+                    c.execute("UPDATE photos SET status='error', error=?, crash_count=MAX(crash_count, ?) WHERE id=?",
+                              (str(e)[:500], crashes, p["id"]))
             job.update(done=i, errors=errors, message=f"Analysed {p['name']}")
             persist.mark_dirty()   # progress is saved to Drive in the background, so a crash loses little
             _trim_memory()
-            rss = _rss_mb()
-            print(f"[scan] {i}/{len(pending)} {p['name']}: memory {rss:.0f} MB", flush=True)
+            rss = _rss_mb() + (_helper.rss if _helper and _helper.proc else 0)
+            print(f"[scan] {i}/{len(pending)} {p['name']}: memory {rss:.0f} MB"
+                  + (f" (helper {_helper.rss:.0f} MB)" if _helper and _helper.proc else ""), flush=True)
             if limit and rss > limit - 90:
                 persist.save_now()   # close to the limit: save right now, in case the next photo is the last one
             if job.cancelled:
                 for f in futs:
                     f.cancel()
                 break
-    job.update(phase="recognizing", message="Matching and grouping faces…")
-    stats = recognize()
-    return {"photos_found": len(rows), "analysed": len(pending), "faces_found": n_faces, "errors": errors,
-            "relinked": relinked, "removed": removed, "replaced": replaced, **stats}
+    return n_faces, errors
 
 
 # ---------------------------------------------------------------- recognition

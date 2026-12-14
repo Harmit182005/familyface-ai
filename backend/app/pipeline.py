@@ -122,6 +122,9 @@ def _rss_mb() -> float:
 
 
 def _memory_limit_mb():
+    """The server's memory limit in MB: from FAMILYFACE_MEMORY_MB, else the container limit, else 512 on Render."""
+    if os.environ.get("FAMILYFACE_MEMORY_MB", "").isdigit():
+        return int(os.environ["FAMILYFACE_MEMORY_MB"])
     for path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
         try:
             v = Path(path).read_text().strip()
@@ -129,13 +132,16 @@ def _memory_limit_mb():
                 return int(v) / 1048576
         except OSError:
             pass
+    if os.environ.get("RENDER"):   # Render sets this; its free plan has 512 MB but doesn't always show it to the app
+        return 512
     return None
 
 
 def worker_count() -> int:
-    """Small servers (under 1 GB, like Render's free 512 MB) get at most 2 photos at a time, whatever FAMILYFACE_WORKERS says."""
+    """Each worker loads its own copy of the face models (~200 MB), so servers under 1 GB (Render's free 512 MB)
+    analyse one photo at a time, whatever FAMILYFACE_WORKERS says. Two at a time runs out of memory there."""
     lim = _memory_limit_mb()
-    return max(1, min(config.WORKERS, 2) if lim and lim < 1024 else config.WORKERS)
+    return 1 if lim and lim < 1024 else max(1, config.WORKERS)
 
 
 _tight = threading.Lock()                 # while memory is tight only one photo at a time may start
@@ -165,7 +171,7 @@ def _analyse(photo):
     return process_photo(photo)
 
 
-_rebuild_gate = threading.Semaphore(2)
+_rebuild_gate = threading.Semaphore(1)   # rebuilding previews loads whole photos: one at a time, next to a scan
 
 
 def rebuild_cache(photo_id: int) -> bool:
@@ -444,7 +450,11 @@ def scan(source: str, location: str, full: bool = False):
                message=f"{len(rows)} photos found, {len(pending)} new to analyse")
     errors = 0
     n_faces = 0
-    with ThreadPoolExecutor(max_workers=worker_count()) as ex:
+    limit = _memory_limit_mb()
+    workers = worker_count()
+    print(f"[scan] {len(pending)} to analyse, {workers} at a time, memory {_rss_mb():.0f} MB of "
+          f"{f'{limit:.0f} MB' if limit else 'unknown limit'}", flush=True)
+    with ThreadPoolExecutor(max_workers=workers) as ex:
         futs = {ex.submit(_guarded, p): p for p in pending}
         for i, fut in enumerate(as_completed(futs), 1):
             p = futs[fut]
@@ -455,8 +465,12 @@ def scan(source: str, location: str, full: bool = False):
                 with db.tx() as c:
                     c.execute("UPDATE photos SET status='error', error=? WHERE id=?", (str(e)[:500], p["id"]))
             job.update(done=i, errors=errors, message=f"Analysed {p['name']}")
-            persist.mark_dirty()   # progress is saved to Drive in the background, so a crash loses at most a minute
+            persist.mark_dirty()   # progress is saved to Drive in the background, so a crash loses little
             _trim_memory()
+            rss = _rss_mb()
+            print(f"[scan] {i}/{len(pending)} {p['name']}: memory {rss:.0f} MB", flush=True)
+            if limit and rss > limit - 90:
+                persist.save_now()   # close to the limit: save right now, in case the next photo is the last one
             if job.cancelled:
                 for f in futs:
                     f.cancel()

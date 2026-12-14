@@ -3,7 +3,7 @@
 The whole SQLite database (photos, faces, names, settings) is copied to one small file in the
 "FamilyFace AI" folder of the connected Google Drive:
 
-* while a scan runs, and after every edit, a background thread saves it (at most once per SAVE_GAP seconds);
+* while a scan runs, and after every edit, a background thread saves it (at most once per SAVE_GAP seconds, 15 by default);
 * when the server restarts with an empty database and Google Drive is connected again, the file is restored,
   so a scan carries on with the photos that are still pending instead of starting from the first one.
 
@@ -25,7 +25,7 @@ import traceback
 from . import config, db, drive
 
 BACKUP_NAME = "familyface-backup.db.gz"
-SAVE_GAP = int(os.environ.get("FAMILYFACE_BACKUP_GAP", "45"))   # seconds between saves, edits are batched
+SAVE_GAP = int(os.environ.get("FAMILYFACE_BACKUP_GAP", "15"))   # seconds between saves, edits are batched
 # what this running server already uses wins over the saved copy: the fresh Google sign-in, and the key that signs login cookies
 KEEP_SETTINGS = ("google_token", "google_user", "secret_key")
 MAX_CRASHES = 2   # a file the server died on this many times is skipped

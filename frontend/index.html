@@ -16,6 +16,9 @@
       #site-foot { position: fixed; left: 0; right: 0; bottom: 0; z-index: 50; height: var(--foot-h); box-sizing: border-box; display: flex; align-items: center; justify-content: center; background: #fbf9f6; border-top: 1px solid #e7e1d8; }
       #site-foot img { height: calc(var(--foot-h) - 8px); width: auto; max-width: 90%; object-fit: contain; display: block; }
       .toast { bottom: calc(var(--foot-h) + 14px) !important; }
+      /* an opened photo/video uses the whole screen: the footer hides until it is closed */
+      body.viewer-open #site-foot { display: none; }
+      body.viewer-open .toast { bottom: 22px !important; }
       .page table { display: block; overflow-x: auto; max-width: 100%; }
       .page h1 { overflow-wrap: anywhere; }
 

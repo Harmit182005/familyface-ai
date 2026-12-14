@@ -13,6 +13,12 @@ export function PhotoViewer({ ids, index, onIndex, onClose }) {
   const [showIgnored, setShowIgnored] = useState(false)
   const id = ids[index]
 
+  // while a photo is open the page footer is hidden (see index.html)
+  useEffect(() => {
+    document.body.classList.add('viewer-open')
+    return () => document.body.classList.remove('viewer-open')
+  }, [])
+
   const load = useCallback(() => api.get(`/api/photos/${id}`).then(setPhoto), [id])
   useEffect(() => { setPhoto(null); setSel(null); load() }, [load])
 

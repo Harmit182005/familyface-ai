@@ -90,6 +90,8 @@ def init():
             conn().execute("ALTER TABLE photos ADD COLUMN analysed_at TEXT")
         if "file_sig" not in cols:      # size + modified time of the file, to notice replaced files
             conn().execute("ALTER TABLE photos ADD COLUMN file_sig TEXT")
+        if "crash_count" not in cols:   # how often the server died (out of memory) while analysing this file
+            conn().execute("ALTER TABLE photos ADD COLUMN crash_count INTEGER NOT NULL DEFAULT 0")
         conn().commit()
 
 

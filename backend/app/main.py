@@ -207,7 +207,8 @@ def auth_callback(request: Request, state: str = "", error: str = ""):
     restored = persist.restore_if_empty()   # fresh server + a backup in Drive = get the earlier work back
     if restored:
         admin.bootstrap_from_env()
-    resp = RedirectResponse(f"{config.FRONTEND_URL}/" + (f"?restored={restored['done']}" if restored else ""))
+    resp = RedirectResponse(f"{config.FRONTEND_URL}/" +
+                            (f"?restored={restored['done']}&skipped={restored['skipped']}" if restored else ""))
     resp.set_cookie(SESSION_COOKIE, signer.dumps(user.get("email") or ""), httponly=True, samesite="lax",
                     max_age=30 * 24 * 3600, secure=config.PUBLIC_URL.startswith("https"))
     return resp

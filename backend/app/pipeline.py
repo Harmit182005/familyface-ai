@@ -143,6 +143,15 @@ _one_video = threading.Semaphore(1)       # videos are the heaviest: never two a
 
 
 def _guarded(photo):
+    """Analyse one file, noting it in Drive first: if the server dies on it, the next restore knows which file it was."""
+    persist.photo_started(photo["id"])
+    try:
+        return _analyse(photo)
+    finally:
+        persist.photo_finished(photo["id"])
+
+
+def _analyse(photo):
     soft = config.MEMORY_SOFT_MB
     if is_video(photo):
         with _one_video:
@@ -427,8 +436,10 @@ def scan(source: str, location: str, full: bool = False):
     if full:  # re-read every photo in this folder from scratch (names are carried over, see process_photo)
         ids = [(r[1],) for r in rows]
         with db.tx() as c:
-            c.executemany("UPDATE photos SET status='pending' WHERE source='%s' AND source_id=?" % source, ids)
-    pending = db.q("SELECT * FROM photos WHERE status IN ('pending','error') AND source=? ORDER BY id", (source,))
+            c.executemany("UPDATE photos SET status='pending', crash_count=0 WHERE source='%s' AND source_id=?" % source, ids)
+    # files the server already died on twice are left out (see persist.py); a full re-scan gives them another try
+    pending = db.q("SELECT * FROM photos WHERE status IN ('pending','error') AND source=? AND crash_count<? ORDER BY id",
+                   (source, persist.MAX_CRASHES))
     job.update(phase="detecting", total=len(pending), done=0,
                message=f"{len(rows)} photos found, {len(pending)} new to analyse")
     errors = 0

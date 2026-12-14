@@ -46,7 +46,9 @@ export default function App() {
     loadFamily(); loadAuth(); loadAdmin(); refresh().catch(() => {})
     const params = new URLSearchParams(window.location.search)
     if (params.get('restored')) {
-      notify(`Your earlier work was restored from Google Drive (${params.get('restored')} photos already scanned). Press Scan to continue.`)
+      const skipped = Number(params.get('skipped') || 0)
+      notify(`Your earlier work was restored from Google Drive (${params.get('restored')} photos already scanned). Press Scan to continue.` +
+        (skipped ? ` ${skipped} file${skipped > 1 ? 's' : ''} crashed the server twice and will be skipped (listed as errors).` : ''))
       window.history.replaceState({}, '', window.location.pathname)
     }
     if (params.get('auth_error')) {

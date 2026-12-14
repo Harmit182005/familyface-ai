@@ -7,6 +7,10 @@ The whole SQLite database (photos, faces, names, settings) is copied to one smal
 * when the server restarts with an empty database and Google Drive is connected again, the file is restored,
   so a scan carries on with the photos that are still pending instead of starting from the first one.
 
+* the files being analysed right now are also written on that Drive file (right before each one starts). If the server
+  dies while analysing them, they are counted on the next restore; a file that killed the server MAX_CRASHES times
+  is skipped (marked as an error), so one huge photo or video can't crash every resumed scan again.
+
 Previews and thumbnails are not saved (they are big); they are rebuilt from Drive when someone looks at them.
 """
 import gzip
@@ -24,10 +28,15 @@ BACKUP_NAME = "familyface-backup.db.gz"
 SAVE_GAP = int(os.environ.get("FAMILYFACE_BACKUP_GAP", "45"))   # seconds between saves, edits are batched
 # what this running server already uses wins over the saved copy: the fresh Google sign-in, and the key that signs login cookies
 KEEP_SETTINGS = ("google_token", "google_user", "secret_key")
+MAX_CRASHES = 2   # a file the server died on this many times is skipped
+CRASH_ERROR = "Skipped: the server ran out of memory on this file {n} times. Run a full re-scan to try it again."
 
 _dirty = threading.Event()
 _save_lock = threading.Lock()
 _state = {"last_saved": None, "last_error": None, "restore_failed": False, "restored": None}
+_file_id = None                     # the backup file in Drive, once known
+_inflight = set()                   # ids of the photos being analysed right now
+_inflight_lock = threading.Lock()   # one metadata write at a time, so the newest list always wins
 
 
 def enabled() -> bool:
@@ -45,7 +54,7 @@ def _counts():
 
 
 def status():
-    return {"enabled": enabled(), **_state}
+    return {"enabled": enabled(), **_state, "in_progress": sorted(_inflight)}
 
 
 # ---------------------------------------------------------------- Drive file
@@ -82,6 +91,7 @@ def _snapshot() -> bytes:
 
 def save_now() -> bool:
     """Upload the database to Drive. Never raises: a failed save must not stop a scan."""
+    global _file_id
     if not enabled() or _state["restore_failed"]:
         return False
     c = _counts()
@@ -99,9 +109,10 @@ def save_now() -> bool:
         old = _find(svc, folder)
         if old:
             svc.files().update(fileId=old["id"], media_body=media, body={"appProperties": props}).execute(num_retries=3)
+            _file_id = old["id"]
         else:
-            svc.files().create(body={"name": BACKUP_NAME, "parents": [folder], "appProperties": props},
-                               media_body=media, fields="id").execute(num_retries=3)
+            _file_id = svc.files().create(body={"name": BACKUP_NAME, "parents": [folder], "appProperties": props},
+                                          media_body=media, fields="id").execute(num_retries=3)["id"]
         _state.update(last_saved=time.time(), last_error=None)
         return True
     except Exception as e:
@@ -129,12 +140,55 @@ def flush():
     if _dirty.is_set():
         _dirty.clear()
         save_now()
+    with _inflight_lock:
+        _inflight.clear()
+    _write_inflight("")   # a normal stop is not a crash: the files being analysed are not to blame
+
+
+# ---------------------------------------------------------------- crash tracking
+
+def _write_inflight(value: str):
+    """Store the list of files being analysed on the backup file in Drive (a quick metadata-only change)."""
+    if not _file_id or not enabled() or _state["restore_failed"]:
+        return
+    try:
+        drive._service().files().update(fileId=_file_id, body={"appProperties": {"inflight": value}}).execute(num_retries=2)
+    except Exception as e:
+        _state["last_error"] = "Could not note the file in progress: " + str(e)[:200]
+
+
+def photo_started(photo_id: int):
+    """Call right before analysing a file. Written to Drive before the heavy work, so it survives an out-of-memory kill."""
+    with _inflight_lock:
+        _inflight.add(photo_id)
+        _write_inflight(",".join(map(str, sorted(_inflight))))
+
+
+def photo_finished(photo_id: int):
+    """No Drive write here: the next photo_started (or save) brings the list up to date."""
+    with _inflight_lock:
+        _inflight.discard(photo_id)
+
+
+def _count_crashes(ids) -> int:
+    """The server died while these files were being analysed: count it, and skip those that did it MAX_CRASHES times."""
+    ids = [int(i) for i in ids]
+    if not ids:
+        return 0
+    marks = ",".join("?" * len(ids))
+    with db.tx() as c:
+        c.execute(f"UPDATE photos SET crash_count=crash_count+1 WHERE status!='done' AND id IN ({marks})", ids)
+        c.execute("UPDATE photos SET status='error', error=REPLACE(?, '{n}', crash_count) "
+                  f"WHERE status!='done' AND crash_count>=? AND id IN ({marks})", [CRASH_ERROR, MAX_CRASHES, *ids])
+    return db.q1(f"SELECT COUNT(*) n FROM photos WHERE status='error' AND crash_count>=? AND id IN ({marks})",
+                 [MAX_CRASHES, *ids])["n"]
 
 
 # ---------------------------------------------------------------- restore
 
 def restore_if_empty() -> dict | None:
     """After a restart the database is empty. If Drive holds a backup, load it. Returns what was restored."""
+    global _file_id
     c = _counts()
     if c["photos"] or c["people"] or not enabled():
         _state["restore_failed"] = False
@@ -170,9 +224,15 @@ def restore_if_empty() -> dict | None:
         for k, v in keep.items():
             if v:
                 db.set_setting(k, v)
-        c = _counts()
+        _file_id = found["id"]
         _state.update(restore_failed=False, restored=time.time(), last_error=None)
-        return {"photos": c["photos"], "done": c["done"], "people": c["people"]}
+        inflight = (found.get("appProperties") or {}).get("inflight", "")
+        skipped = _count_crashes(x for x in inflight.split(",") if x.strip().isdigit())
+        if inflight:
+            _write_inflight("")   # counted once; a second restore must not count the same crash again
+            save_now()            # keep the new crash counts even if the server dies again within a minute
+        c = _counts()
+        return {"photos": c["photos"], "done": c["done"], "people": c["people"], "skipped": skipped}
     except Exception as e:
         traceback.print_exc()
         _state.update(restore_failed=True, last_error="Restore failed: " + str(e)[:250])

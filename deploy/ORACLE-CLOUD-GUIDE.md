@@ -1,10 +1,14 @@
 # Put FamilyFace online 24/7 for free (Oracle Cloud "Always Free")
 
 You get a free server that runs all the time, even when your Mac is off:
-4 CPU cores, 24 GB RAM and up to 200 GB of disk, which is plenty for your 5 GB of photos and videos.
+4 CPU cores, 24 GB RAM and up to 200 GB of disk. Unlike Render's free plan (512 MB, wiped on every restart),
+it has enough memory for big photos and 4K videos, and its disk keeps everything across restarts.
 Your names, tags and corrections come along, so nothing has to be redone.
 
-Time needed: about 1 hour (most of it is the 5 GB upload).
+**Photos in Google Drive (moving from Render)?** Follow steps 1–4, then the **Google Drive** steps 5–7 below
+instead of the upload steps. It takes about 30 minutes, and nothing big is uploaded from your Mac.
+
+Time needed: about 1 hour with the Mac upload (most of it is the 5 GB upload).
 
 ---
 
@@ -42,6 +46,64 @@ Time needed: about 1 hour (most of it is the 5 GB upload).
 
 Your site will be **https://havanphotos.duckdns.org** (with your own name).
 *(No-signup alternative: `140-238-10-20.sslip.io`, which is your IP with dashes.)*
+
+## Google Drive setup (moving from Render), instead of steps 5–7 below
+
+**5D. Send the code.** On your Mac, in Terminal (your own key file name and IP):
+```bash
+chmod 600 ~/Downloads/ssh-key-*.key
+```
+```bash
+ssh -i ~/Downloads/ssh-key-*.key ubuntu@140.238.10.20 "sudo apt-get update -y && sudo apt-get install -y rsync"
+```
+```bash
+cd ~/Downloads/face/familyface-ai && CODE_ONLY=1 bash deploy/upload.sh 140.238.10.20 ~/Downloads/ssh-key-*.key
+```
+
+**6D. Set up and start the server.** Log in, run the setup, log out and in again:
+```bash
+ssh -i ~/Downloads/ssh-key-*.key ubuntu@140.238.10.20
+```
+```bash
+bash ~/familyface-ai/deploy/server-setup.sh
+```
+```bash
+exit
+```
+Log in again (same `ssh` command), then:
+```bash
+cd ~/familyface-ai && cp .env.example .env && nano .env
+```
+Set `DOMAIN` and `FAMILYFACE_PUBLIC_URL` to your address, and `ADMIN_USER` / `ADMIN_PASSWORD` to the admin login
+you want. Save with **Ctrl+O, Enter, Ctrl+X**.
+
+**The Google sign-in file.** Drive needs the same `client_secret.json` Render uses (Render: your service →
+*Environment* → *Secret Files*; or Google Cloud Console → *APIs & Services → Credentials* → your OAuth client →
+*Download JSON*). Copy it to the server, from a **second** Terminal window on your Mac:
+```bash
+scp -i ~/Downloads/ssh-key-*.key ~/Downloads/client_secret*.json ubuntu@140.238.10.20:/srv/familyface/data/client_secret.json
+```
+Back on the server:
+```bash
+bash deploy/start.sh
+```
+The first build takes 5–10 minutes.
+
+**7D. Tell Google about the new address.** Google Cloud Console → *APIs & Services → Credentials* → your OAuth
+client → *Authorized redirect URIs* → **Add URI**: `https://your-name.duckdns.org/api/auth/callback`
+→ **Save**. (Keep the Render one until the move is done.) It can take a few minutes to apply.
+
+**8D. Get your work back and scan.** Open `https://your-name.duckdns.org`, log in as admin, click
+**Connect Google Drive**. The server is empty, so it restores your work from the backup in Drive
+("Your earlier work was restored…"). Then click **Scan Drive Photos**: it carries on with the photos that are
+left, 4 at a time, videos included.
+
+**9D. Switch Render off.** Once the new site works: Render → your service → *Settings* → **Suspend Web Service**.
+Two servers must not scan at the same time: both would save to the same backup file in Drive.
+
+Then set the family password (step 7 below, the `--family` line) and share the link.
+
+---
 
 ## Step 5 — Upload everything from your Mac
 Open **Terminal** on your Mac and run these (use your own key file name and IP):

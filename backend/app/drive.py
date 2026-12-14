@@ -187,6 +187,25 @@ def download_to(file_id: str, fh, max_bytes: int = 400 * 1024 * 1024):
         _, done = dl.next_chunk(num_retries=3)
 
 
+def video_preview(file_id: str, max_side: int):
+    """Drive's own preview picture of a video (one frame), so the video itself is never downloaded or decoded.
+    Returns (PIL RGB image, video width, video height)."""
+    from google.auth.transport.requests import AuthorizedSession
+    from PIL import Image
+    meta = _service().files().get(fileId=file_id, fields="thumbnailLink,videoMediaMetadata(width,height)",
+                                  supportsAllDrives=True).execute()
+    link = meta.get("thumbnailLink")
+    if not link:
+        raise ValueError("Google Drive has no preview picture for this video yet, skipped (try again later)")
+    link = re.sub(r"=s\d+(-[a-z0-9-]+)?$", f"=s{max_side}", link)   # ask for a bigger picture than the default 220 px
+    r = AuthorizedSession(credentials()).get(link, timeout=60)
+    r.raise_for_status()
+    img = Image.open(io.BytesIO(r.content)).convert("RGB")
+    img.thumbnail((max_side, max_side))
+    vm = meta.get("videoMediaMetadata") or {}
+    return img, int(vm.get("width") or img.width), int(vm.get("height") or img.height)
+
+
 # ---------- organising: one folder per person, filled with shortcuts ----------
 
 def _ensure_folder(name: str, parent: str, known_id: str | None = None) -> str:

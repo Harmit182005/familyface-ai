@@ -231,8 +231,13 @@ def _video_taken_at(name: str):
         return None
 
 
-def process_video(photo):
-    """Look for faces in a few frames of the video; each person is kept once per video."""
+def _small_server() -> bool:
+    lim = _memory_limit_mb()
+    return bool(lim and lim < 1024)
+
+
+def _read_video_frames(photo):
+    """Download the video and read a few frames from it. Returns ([(PIL image, faces)], width, height)."""
     import cv2
     from PIL import Image
     tmp = None
@@ -272,6 +277,20 @@ def process_video(photo):
     finally:
         if tmp:
             os.unlink(tmp.name)
+    return frames, W, H
+
+
+def process_video(photo):
+    """Look for faces in a few frames of the video; each person is kept once per video."""
+    if photo["source"] != "local" and _small_server():
+        # a phone video (4K, HEVC) needs more memory to download and decode than a 512 MB server has, and going over
+        # the limit restarts the whole server. There, Drive's own preview picture of the video is analysed instead.
+        img, W, H = drive.video_preview(photo["source_id"], config.DETECT_MAX_SIDE)
+        if img.width < img.height and W > H:
+            W, H = H, W  # rotated phone video
+        frames = [(img, faces.analyze(images.to_bgr(img)))]
+    else:
+        frames, W, H = _read_video_frames(photo)
     if not frames:
         raise ValueError("No frames could be read from the video")
     # thumbnail = the sampled frame with the most faces (middle one on a tie)

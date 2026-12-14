@@ -5,6 +5,7 @@ shows the review queues needs the admin to be signed in.
 """
 import hashlib
 import hmac
+import os
 import secrets
 import time
 
@@ -23,6 +24,23 @@ def set_credentials(username: str, password: str):
     salt = secrets.token_bytes(16)
     db.set_setting("admin_user", username)
     db.set_setting("admin_pw", f"pbkdf2_sha256${salt.hex()}${_hash(password, salt)}")
+
+
+def bootstrap_from_env():
+    """On hosts with no disk the database starts empty after every restart. If ADMIN_USER and ADMIN_PASSWORD are set
+    as environment variables, the admin login is (re)created from them, so nobody is locked out by a restart."""
+    user, pw = os.environ.get("ADMIN_USER", "").strip(), os.environ.get("ADMIN_PASSWORD", "")
+    if not user or len(pw) < 8:
+        return
+    if db.get_setting("admin_user") == user and check(user, pw):
+        return
+    set_credentials(user, pw)
+
+
+def env_secret() -> str:
+    """A signing key that stays the same across restarts (derived from ADMIN_PASSWORD), so login cookies survive them."""
+    pw = os.environ.get("ADMIN_PASSWORD", "")
+    return hashlib.sha256(b"familyface-cookie-key|" + pw.encode()).hexdigest() if pw else ""
 
 
 def configured() -> bool:
@@ -55,7 +73,7 @@ def cleared(ip: str):
 
 
 # GET endpoints that only the admin may read
-ADMIN_GET_PREFIXES = ("/api/settings", "/api/review/", "/api/clusters", "/api/jobs/", "/api/auth/login")
+ADMIN_GET_PREFIXES = ("/api/settings", "/api/review/", "/api/clusters", "/api/jobs/", "/api/auth/login", "/api/backup")
 PUBLIC_POSTS = ("/api/admin/login", "/api/admin/logout", "/api/viewer/login", "/api/viewer/logout")
 
 

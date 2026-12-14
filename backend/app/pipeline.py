@@ -11,7 +11,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import config, db, drive, faces, images
+from . import config, db, drive, faces, images, persist
 
 recognize_lock = threading.Lock()
 
@@ -109,6 +109,72 @@ def _trim_memory():
         ctypes.CDLL("libc.so.6").malloc_trim(0)
     except Exception:
         pass
+
+
+# ---------------------------------------------------------------- memory guard
+
+def _rss_mb() -> float:
+    try:
+        with open("/proc/self/statm") as f:
+            return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") / 1048576
+    except Exception:
+        return 0.0
+
+
+def _memory_limit_mb():
+    for path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            v = Path(path).read_text().strip()
+            if v.isdigit() and int(v) < 1 << 40:
+                return int(v) / 1048576
+        except OSError:
+            pass
+    return None
+
+
+def worker_count() -> int:
+    """Small servers (under 1 GB, like Render's free 512 MB) get at most 2 photos at a time, whatever FAMILYFACE_WORKERS says."""
+    lim = _memory_limit_mb()
+    return max(1, min(config.WORKERS, 2) if lim and lim < 1024 else config.WORKERS)
+
+
+_tight = threading.Lock()                 # while memory is tight only one photo at a time may start
+_one_video = threading.Semaphore(1)       # videos are the heaviest: never two at once
+
+
+def _guarded(photo):
+    soft = config.MEMORY_SOFT_MB
+    if is_video(photo):
+        with _one_video:
+            if _rss_mb() > soft:
+                _trim_memory()
+            return process_photo(photo)
+    if soft and _rss_mb() > soft:
+        with _tight:
+            _trim_memory()
+            return process_photo(photo)
+    return process_photo(photo)
+
+
+_rebuild_gate = threading.Semaphore(2)
+
+
+def rebuild_cache(photo_id: int) -> bool:
+    """After a restart the preview/thumbnail cache is empty. Re-create it for one photo from its source file."""
+    p = db.q1("SELECT * FROM photos WHERE id=? AND status='done'", (photo_id,))
+    if not p or is_video(p):
+        return False
+    with _rebuild_gate:
+        if images.cache_path(photo_id, "preview").exists():
+            return True   # another request just made it
+        try:
+            img, _, _ = images.load(_fetch(p))
+            images.write_cache(photo_id, img)
+            for f in db.q("SELECT id, x, y, w, h FROM faces WHERE photo_id=?", (photo_id,)):
+                images.save_face_crop(img, f["id"], (f["x"], f["y"], f["w"], f["h"]))
+        except Exception:
+            return False
+    return True
 
 
 def _fetch(photo) -> bytes:
@@ -367,8 +433,8 @@ def scan(source: str, location: str, full: bool = False):
                message=f"{len(rows)} photos found, {len(pending)} new to analyse")
     errors = 0
     n_faces = 0
-    with ThreadPoolExecutor(max_workers=config.WORKERS) as ex:
-        futs = {ex.submit(process_photo, p): p for p in pending}
+    with ThreadPoolExecutor(max_workers=worker_count()) as ex:
+        futs = {ex.submit(_guarded, p): p for p in pending}
         for i, fut in enumerate(as_completed(futs), 1):
             p = futs[fut]
             try:
@@ -378,6 +444,7 @@ def scan(source: str, location: str, full: bool = False):
                 with db.tx() as c:
                     c.execute("UPDATE photos SET status='error', error=? WHERE id=?", (str(e)[:500], p["id"]))
             job.update(done=i, errors=errors, message=f"Analysed {p['name']}")
+            persist.mark_dirty()   # progress is saved to Drive in the background, so a crash loses at most a minute
             _trim_memory()
             if job.cancelled:
                 for f in futs:

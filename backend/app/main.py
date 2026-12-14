@@ -9,13 +9,18 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Resp
 from fastapi.staticfiles import StaticFiles
 from itsdangerous import BadSignature, URLSafeTimedSerializer
 
-from . import admin, config, db, drive, faces, images, pipeline
+import atexit
+
+from . import admin, config, db, drive, faces, images, persist, pipeline
 
 db.init()
+admin.bootstrap_from_env()     # no-disk hosts: the admin login comes back by itself after a restart
+persist.start()                # background saver (database -> Google Drive)
+atexit.register(persist.flush)  # a normal restart/deploy saves what is still unsaved
 app = FastAPI(title="FamilyFace AI")
 
 SESSION_COOKIE = "ff_session"
-_secret = config.SECRET_KEY or db.get_setting("secret_key")
+_secret = config.SECRET_KEY or admin.env_secret() or db.get_setting("secret_key")
 if not _secret:
     _secret = secrets.token_urlsafe(32)
     db.set_setting("secret_key", _secret)
@@ -50,6 +55,17 @@ async def require_admin(request: Request, call_next):
     if admin.needs_admin(request.method, request.url.path) and not _is_admin(request):
         return JSONResponse({"detail": "Admin login required"}, status_code=403)
     return await call_next(request)
+
+
+@app.middleware("http")
+async def autosave(request: Request, call_next):
+    """Every successful change (naming a person, a scan result...) schedules a save of the database to Drive."""
+    resp = await call_next(request)
+    path = request.url.path
+    if request.method not in ("GET", "HEAD", "OPTIONS") and path.startswith("/api/") and resp.status_code < 400 \
+            and not path.startswith(("/api/backup", "/api/admin/", "/api/viewer/")):
+        persist.mark_dirty()
+    return resp
 
 
 view_signer = URLSafeTimedSerializer(_secret, salt="family")
@@ -188,7 +204,10 @@ def auth_callback(request: Request, state: str = "", error: str = ""):
     if config.ALLOWED_EMAILS and (user.get("email") or "").lower() not in config.ALLOWED_EMAILS:
         drive.disconnect()
         return RedirectResponse(f"{config.FRONTEND_URL}/?auth_error=This Google account is not allowed")
-    resp = RedirectResponse(f"{config.FRONTEND_URL}/")
+    restored = persist.restore_if_empty()   # fresh server + a backup in Drive = get the earlier work back
+    if restored:
+        admin.bootstrap_from_env()
+    resp = RedirectResponse(f"{config.FRONTEND_URL}/" + (f"?restored={restored['done']}" if restored else ""))
     resp.set_cookie(SESSION_COOKIE, signer.dumps(user.get("email") or ""), httponly=True, samesite="lax",
                     max_age=30 * 24 * 3600, secure=config.PUBLIC_URL.startswith("https"))
     return resp
@@ -271,6 +290,25 @@ def drive_sync():
     except RuntimeError as e:
         raise HTTPException(409, str(e))
     return pipeline.job.snapshot()
+
+
+@app.get("/api/backup/status")
+def backup_status():
+    return persist.status()
+
+
+@app.post("/api/backup/save")
+def backup_save():
+    ok = persist.save_now()
+    return {**persist.status(), "ok": ok}
+
+
+@app.post("/api/backup/restore")
+def backup_restore():
+    r = persist.restore_if_empty()
+    if r:
+        admin.bootstrap_from_env()
+    return {**persist.status(), "restored_counts": r}
 
 
 @app.get("/api/jobs/current")
@@ -388,7 +426,7 @@ def get_photo(pid: int):
 
 def _cached(pid, kind):
     path = images.cache_path(pid, kind)
-    if not path.exists():
+    if not path.exists() and not pipeline.rebuild_cache(pid):  # after a restart the cache is empty: rebuild it from the source
         raise HTTPException(404)
     # no-cache = the browser must re-check (cheap 304) so a replaced photo never shows its old picture
     return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "private, no-cache"})
@@ -496,6 +534,8 @@ def face_crop(fid: int, request: Request):
     if not f:
         raise HTTPException(404)
     data = images.face_crop(f["photo_id"], f["id"], (f["x"], f["y"], f["w"], f["h"]))
+    if data is None and pipeline.rebuild_cache(f["photo_id"]):
+        data = images.face_crop(f["photo_id"], f["id"], (f["x"], f["y"], f["w"], f["h"]))
     if data is None:
         raise HTTPException(404)
     import hashlib

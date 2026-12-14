@@ -38,6 +38,8 @@ THUMB_MAX_SIDE = 420
 MIN_FACE_PX = 36            # faces smaller than this (in the detection image) are skipped
 DETECTION_SCORE = 0.82
 WORKERS = int(os.environ.get("FAMILYFACE_WORKERS", "4"))
+# above this process size (MB) photos are analysed one at a time until memory is back down (0 = off)
+MEMORY_SOFT_MB = int(os.environ.get("FAMILYFACE_MEMORY_SOFT_MB", "330"))
 
 # Recognition thresholds (cosine similarity of SFace embeddings)
 AUTO_ASSIGN_SIM = 0.60      # >= : assigned automatically

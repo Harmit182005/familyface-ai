@@ -45,6 +45,10 @@ export default function App() {
   useEffect(() => {
     loadFamily(); loadAuth(); loadAdmin(); refresh().catch(() => {})
     const params = new URLSearchParams(window.location.search)
+    if (params.get('restored')) {
+      notify(`Your earlier work was restored from Google Drive (${params.get('restored')} photos already scanned). Press Scan to continue.`)
+      window.history.replaceState({}, '', window.location.pathname)
+    }
     if (params.get('auth_error')) {
       notify('Google sign-in failed: ' + params.get('auth_error'), 'err')
       window.history.replaceState({}, '', window.location.pathname)
@@ -69,7 +73,10 @@ export default function App() {
           else if (j.kind === 'drive_sync' && j.result) notify(`Drive updated: ${j.result.created} shortcuts added, ${j.result.removed} removed`)
         }
         wasRunning.current = j.running
-      } catch { /* backend restarting */ }
+      } catch (e) {
+        // the server restarted and no longer knows this admin session: go back to the login instead of retrying forever
+        if (alive && /Admin login required/.test(e.message)) { setIsAdmin(false); notify('Admin session ended. Please log in again.', 'err') }
+      }
     }
     tick()
     const iv = setInterval(tick, 1500)

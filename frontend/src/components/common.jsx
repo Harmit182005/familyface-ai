@@ -80,7 +80,7 @@ export function PhotoGrid({ items, onOpen, total, onMore, selection }) {
           <figure key={p.id} className={`photo ${selection?.has(p.id) ? 'picked' : ''}`}
             onClick={() => (selection ? selection.toggle(p.id) : onOpen(i))}>
             {selection && <span className="pick">{selection.has(p.id) ? '✓' : ''}</span>}
-            <img src={thumb(p.id, p.v)} alt={p.name} loading="lazy" />
+            <Thumb src={thumb(p.id, p.v)} alt={p.name} />
             {(p.mime || '').startsWith('video/') && <span className="play-badge" title="Video">▶</span>}
             {p.people?.length > 0 && (
               <figcaption>{p.people.map((x) => x.name).join(', ')}</figcaption>
@@ -91,6 +91,18 @@ export function PhotoGrid({ items, onOpen, total, onMore, selection }) {
       {total > items.length && <div className="more"><button className="btn" onClick={onMore}>Show more ({total - items.length} left)</button></div>}
     </>
   )
+}
+
+/** After a server restart thumbnails are rebuilt from Google Drive on first view, which can time out while many load
+ *  at once: try again a few times instead of leaving a broken image. */
+function Thumb({ src, alt }) {
+  const [tries, setTries] = useState(0)
+  const [failed, setFailed] = useState(false)
+  useEffect(() => { setTries(0); setFailed(false) }, [src])
+  const url = tries ? `${src}${src.includes('?') ? '&' : '?'}retry=${tries}` : src
+  if (failed) return <div className="thumb-missing" title={alt}>Preview not available</div>
+  return <img src={url} alt={alt} loading="lazy"
+    onError={() => (tries < 3 ? setTimeout(() => setTries((t) => t + 1), 1500 * (tries + 1)) : setFailed(true))} />
 }
 
 export function Empty({ title, children }) {

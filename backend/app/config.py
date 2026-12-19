@@ -44,6 +44,7 @@ MEMORY_SOFT_MB = int(os.environ.get("FAMILYFACE_MEMORY_SOFT_MB", "330"))
 # Recognition thresholds (cosine similarity of SFace embeddings)
 AUTO_ASSIGN_SIM = 0.60      # >= : assigned automatically
 SUGGEST_SIM = 0.47          # >= : suggested, needs human verification
+KEEP_AUTO_SIM = 0.40        # >= : a face matched automatically earlier stays matched (photos don't vanish by themselves)
 CLUSTER_SIM = 0.42          # average-linkage threshold when grouping unknown faces
 MIN_CLUSTER_SIZE = 2
 

@@ -33,7 +33,10 @@ CRASH_ERROR = "Skipped: the server ran out of memory on this file {n} times. Run
 
 _dirty = threading.Event()
 _save_lock = threading.Lock()
-_state = {"last_saved": None, "last_error": None, "restore_failed": False, "restored": None}
+_state = {"last_saved": None, "last_error": None, "restore_failed": False, "restored": None,
+          # False while this server started with an empty database and has not yet checked Drive for a backup:
+          # saving then could replace the real backup with a nearly empty database, so saves wait for the check
+          "checked": True}
 _file_id = None                     # the backup file in Drive, once known
 _inflight = set()                   # ids of the photos being analysed right now
 _inflight_lock = threading.Lock()   # one metadata write at a time, so the newest list always wins
@@ -89,11 +92,21 @@ def _snapshot() -> bytes:
         os.unlink(tmp)
 
 
+def started_empty():
+    """Called once at start-up: a server that starts with an empty database must look for a backup before saving."""
+    c = _counts()
+    _state["checked"] = bool(c["photos"] or c["people"])
+
+
 def save_now() -> bool:
     """Upload the database to Drive. Never raises: a failed save must not stop a scan."""
     global _file_id
     if not enabled() or _state["restore_failed"]:
         return False
+    if not _state["checked"]:
+        restore_if_empty()          # look for a backup first; never overwrite one we have not seen
+        if not _state["checked"]:
+            return False
     c = _counts()
     if not c["photos"] and not c["people"]:
         return False  # never replace a backup with an empty database
@@ -107,6 +120,11 @@ def save_now() -> bool:
         media = MediaIoBaseUpload(io.BytesIO(_snapshot()), mimetype="application/gzip", resumable=True)
         props = {"photos": str(c["photos"]), "done": str(c["done"]), "people": str(c["people"])}
         old = _find(svc, folder)
+        if old and _shrinks(old.get("appProperties") or {}, c):
+            # the new copy holds fewer photos or people than the saved one: keep the old one too, so nothing is lost
+            stamp = time.strftime("%Y-%m-%d %H%M")
+            svc.files().copy(fileId=old["id"], body={"name": f"familyface-backup (before {stamp}).db.gz",
+                                                     "parents": [folder]}).execute(num_retries=3)
         if old:
             svc.files().update(fileId=old["id"], media_body=media, body={"appProperties": props}).execute(num_retries=3)
             _file_id = old["id"]
@@ -121,6 +139,13 @@ def save_now() -> bool:
         return False
     finally:
         _save_lock.release()
+
+
+def _shrinks(props: dict, now: dict) -> bool:
+    try:
+        return int(props.get("photos", 0)) > now["photos"] or int(props.get("people", 0)) > now["people"]
+    except ValueError:
+        return False
 
 
 def _loop():
@@ -180,6 +205,8 @@ def _count_crashes(ids) -> int:
         c.execute(f"UPDATE photos SET crash_count=crash_count+1 WHERE status!='done' AND id IN ({marks})", ids)
         c.execute("UPDATE photos SET status='error', error=REPLACE(?, '{n}', crash_count) "
                   f"WHERE status!='done' AND crash_count>=? AND id IN ({marks})", [CRASH_ERROR, MAX_CRASHES, *ids])
+        # a photo that was analysed before keeps its earlier result and stays visible
+        c.execute(f"UPDATE photos SET status='done' WHERE status='error' AND analysed_at IS NOT NULL AND id IN ({marks})", ids)
     return db.q1(f"SELECT COUNT(*) n FROM photos WHERE status='error' AND crash_count>=? AND id IN ({marks})",
                  [MAX_CRASHES, *ids])["n"]
 
@@ -190,15 +217,20 @@ def restore_if_empty() -> dict | None:
     """After a restart the database is empty. If Drive holds a backup, load it. Returns what was restored."""
     global _file_id
     c = _counts()
-    if c["photos"] or c["people"] or not enabled():
+    if not enabled():
+        return None
+    if (c["photos"] or c["people"]) and _state["checked"]:
         _state["restore_failed"] = False
         return None
     try:
         svc = drive._service()
         found = _find(svc, _folder_id())
         if not found:
-            _state["restore_failed"] = False   # nothing to protect yet
+            _state.update(restore_failed=False, checked=True)   # nothing to protect yet
             return None
+        if c["photos"] or c["people"]:
+            # something was added before the backup could be checked: the backup is the real library, so it wins
+            print(f"[backup] replacing {c['photos']} photos / {c['people']} people made before the restore", flush=True)
         from googleapiclient.http import MediaIoBaseDownload
         buf = io.BytesIO()
         dl = MediaIoBaseDownload(buf, svc.files().get_media(fileId=found["id"]), chunksize=8 * 1024 * 1024)
@@ -225,7 +257,7 @@ def restore_if_empty() -> dict | None:
             if v:
                 db.set_setting(k, v)
         _file_id = found["id"]
-        _state.update(restore_failed=False, restored=time.time(), last_error=None)
+        _state.update(restore_failed=False, restored=time.time(), last_error=None, checked=True)
         inflight = (found.get("appProperties") or {}).get("inflight", "")
         skipped = _count_crashes(x for x in inflight.split(",") if x.strip().isdigit())
         if inflight:

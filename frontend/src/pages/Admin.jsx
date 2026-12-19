@@ -87,6 +87,7 @@ function AdminPanel() {
       </header>
 
       <FamilyAccess />
+      {auth?.connected && <KeepDrive />}
 
       <section className="card review-card">
         <div>
@@ -146,13 +147,13 @@ function AdminPanel() {
 }
 
 function FamilyAccess() {
-  const { access, loadViewer, notify } = useApp()
+  const { family, loadFamily, notify } = useApp()
   const [pw, setPw] = useState('')
-  const on = access?.required
+  const on = family?.required
   const save = async (password) => {
     try {
       await api.post('/api/admin/family-password', { password })
-      setPw(''); await loadViewer()
+      setPw(''); await loadFamily()
       notify(password ? 'Family password saved. Everyone has to enter the new one.' : 'Family password turned off: anyone with the link can view.')
     } catch (e) { notify(e.message, 'err') }
   }
@@ -167,6 +168,30 @@ function FamilyAccess() {
         <button className="btn primary" disabled={pw.length < 6}>{on ? 'Change' : 'Turn on'}</button>
         {on && <button type="button" className="btn ghost danger" onClick={() => window.confirm('Turn off the family password? Anyone with the link will see all photos.') && save(null)}>Turn off</button>}
       </form>
+    </section>
+  )
+}
+
+/** Hosts with no disk (Render's free plan) forget the Google sign-in at every restart. Saving it as an environment
+ *  variable lets the server reconnect and restore the library from the Drive backup by itself. */
+function KeepDrive() {
+  const { notify } = useApp()
+  const [info, setInfo] = useState(null)
+  const [show, setShow] = useState(false)
+  useEffect(() => { api.get('/api/admin/google-token').then(setInfo).catch(() => {}) }, [])
+  if (!info?.token) return null
+  const copy = () => navigator.clipboard.writeText(info.token).then(() => notify('Copied. Paste it into your host as FAMILYFACE_GOOGLE_TOKEN.'), () => setShow(true))
+  return (
+    <section className="card">
+      <div className="card-head"><h2>Stay connected after restarts</h2>{info.from_env && <span className="pill confirmed">Set up</span>}</div>
+      <p className="muted">{info.from_env
+        ? 'The server reconnects to Google Drive by itself after a restart and loads your library from the Drive backup. If you disconnect Google, update the value below in your host settings.'
+        : 'On hosts that wipe their disk on restart (like Render\'s free plan), add an environment variable named FAMILYFACE_GOOGLE_TOKEN with this value. The server then reconnects to Drive and restores every photo and name by itself after each restart. Keep it secret: it gives access to your Drive.'}</p>
+      <div className="row">
+        <button className="btn small" onClick={copy}>Copy value</button>
+        <button className="btn small ghost" onClick={() => setShow(!show)}>{show ? 'Hide' : 'Show'}</button>
+      </div>
+      {show && <textarea readOnly rows={4} style={{ width: '100%', fontFamily: 'monospace', fontSize: 12 }} value={info.token} onFocus={(e) => e.target.select()} />}
     </section>
   )
 }

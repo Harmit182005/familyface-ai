@@ -15,6 +15,10 @@ from . import admin, config, db, drive, faces, images, persist, pipeline
 
 db.init()
 admin.bootstrap_from_env()     # no-disk hosts: the admin login comes back by itself after a restart
+persist.started_empty()        # an empty database must look for a backup in Drive before it may save over it
+drive.bootstrap_from_env()     # no-disk hosts: the Google Drive connection comes back by itself after a restart
+if persist.restore_if_empty():  # ...and with it the whole library, before the first visitor arrives
+    admin.bootstrap_from_env()
 persist.start()                # background saver (database -> Google Drive)
 atexit.register(persist.flush)  # a normal restart/deploy saves what is still unsaved
 app = FastAPI(title="FamilyFace AI")
@@ -133,6 +137,25 @@ def admin_login(request: Request, body: dict = Body(...)):
     resp.set_cookie(admin.COOKIE, admin_signer.dumps(db.get_setting("admin_user")), httponly=True, samesite="strict",
                     max_age=admin.MAX_AGE, secure=config.PUBLIC_URL.startswith("https"))
     return resp
+
+
+@app.get("/api/admin/google-token")
+def admin_google_token(request: Request):
+    """For hosts with no disk: the value of FAMILYFACE_GOOGLE_TOKEN that keeps Drive connected across restarts."""
+    if not _is_admin(request):
+        raise HTTPException(403, "Admin login required")
+    return {"token": drive.env_token(), "from_env": bool(__import__("os").environ.get("FAMILYFACE_GOOGLE_TOKEN"))}
+
+
+@app.post("/api/admin/family-password")
+def set_family_password(body: dict = Body(...)):
+    """Admin only (see admin.needs_admin): turn the family password on, change it (logs every visitor out) or off."""
+    pw = body.get("password")
+    if pw is not None and len(str(pw)) < 6:
+        raise HTTPException(400, "Use at least 6 characters")
+    admin.set_view_password(str(pw) if pw else None)
+    persist.mark_dirty()
+    return {"required": admin.view_required()}
 
 
 @app.post("/api/admin/logout")
@@ -326,18 +349,18 @@ def cancel_job():
 @app.get("/api/stats")
 def stats():
     s = db.q1("""SELECT (SELECT COUNT(*) FROM photos) photos,
-                        (SELECT COUNT(*) FROM photos WHERE status='done') analysed,
-                        (SELECT COUNT(*) FROM photos WHERE status='done' AND mime LIKE 'video/%') videos,
+                        (SELECT COUNT(*) FROM photos WHERE {v}) analysed,
+                        (SELECT COUNT(*) FROM photos WHERE {v} AND mime LIKE 'video/%') videos,
                         (SELECT COUNT(*) FROM photos WHERE status='pending') pending,
                         (SELECT COUNT(*) FROM photos WHERE status='error') errors,
-                        (SELECT COUNT(*) FROM photos WHERE status='done' AND face_count=0) no_faces,
+                        (SELECT COUNT(*) FROM photos WHERE {v} AND face_count=0) no_faces,
                         (SELECT COUNT(*) FROM faces) faces,
                         (SELECT COUNT(*) FROM faces WHERE status IN ('auto','confirmed')) identified,
                         (SELECT COUNT(*) FROM faces WHERE status='suggested') suggested,
                         (SELECT COUNT(*) FROM faces WHERE status='unknown') unknown,
                         (SELECT COUNT(*) FROM faces WHERE status='ignored') ignored,
                         (SELECT COUNT(DISTINCT cluster_id) FROM faces WHERE status='unknown' AND cluster_id IS NOT NULL) clusters,
-                        (SELECT COUNT(*) FROM persons) people""")
+                        (SELECT COUNT(*) FROM persons) people""".replace("{v}", db.VISIBLE))
     return s
 
 
@@ -356,7 +379,8 @@ def _photo_people(photo_ids):
 
 def _photo_filter(person: str = "", mode: str = "any", q: str = "", filter: str = ""):
     """WHERE clause shared by the photo list and the ZIP download, so a download contains exactly what is shown."""
-    where, args = ["ph.status='done'"], []
+    # a photo shown once stays shown, also while it is being re-analysed or if a re-analysis failed
+    where, args = [db.VISIBLE.replace("status", "ph.status").replace("analysed_at", "ph.analysed_at")], []
     pids = _ids(person)
     if pids:
         marks = ",".join("?" * len(pids))
@@ -444,7 +468,7 @@ def photo_preview(pid: int):
 
 
 @app.get("/api/photos/{pid}/original")
-def photo_original(pid: int, download: bool = False):
+def photo_original(pid: int, request: Request = None, download: bool = False):
     p = db.q1("SELECT * FROM photos WHERE id=?", (pid,))
     if not p:
         raise HTTPException(404)
@@ -453,8 +477,23 @@ def photo_original(pid: int, download: bool = False):
         if not Path(p["source_id"]).exists():
             raise HTTPException(404, "Original file is no longer there")
         return FileResponse(p["source_id"], headers=headers)
-    data = drive.download(p["source_id"])
-    return StreamingResponse(io.BytesIO(data), media_type=p.get("mime") or "image/jpeg", headers=headers)
+    rng = request.headers.get("range") if request else None
+    try:
+        r = drive.open_media(p["source_id"], rng)
+    except Exception:
+        raise HTTPException(404, "The original file can't be opened in Google Drive (moved, deleted or no access)")
+    headers["Accept-Ranges"] = "bytes"
+    for h in ("Content-Length", "Content-Range"):
+        if r.headers.get(h):
+            headers[h] = r.headers[h]
+
+    def body():
+        try:
+            yield from r.iter_content(1 << 20)
+        finally:
+            r.close()
+    return StreamingResponse(body(), status_code=r.status_code if r.status_code == 206 else 200,
+                             media_type=p.get("mime") or "image/jpeg", headers=headers)
 
 
 def _disposition(kind: str, filename: str) -> str:
@@ -488,14 +527,14 @@ def download_zip(ids: str = "", person: str = "", mode: str = "any", q: str = ""
     if ids:
         sel = _ids(ids)
         marks = ",".join("?" * len(sel))
-        rows = db.q(f"SELECT id, source, source_id, name, folder FROM photos WHERE status='done' AND id IN ({marks})", sel)
+        rows = db.q(f"SELECT id, source, source_id, name, folder FROM photos WHERE {db.VISIBLE} AND id IN ({marks})", sel)
     else:
         w, args = _photo_filter(person, mode, q, filter)
         rows = db.q(f"SELECT id, source, source_id, name, folder FROM photos ph WHERE {w} ORDER BY COALESCE(ph.taken_at, ph.added_at), ph.id", args)
     if not rows:
         raise HTTPException(404, "No photos to download")
     if len(rows) == 1:  # a single photo needs no zip
-        return photo_original(rows[0]["id"], download=True)
+        return photo_original(rows[0]["id"], None, download=True)
 
     def generate():
         out = _ZipStream()
@@ -511,16 +550,24 @@ def download_zip(ids: str = "", person: str = "", mode: str = "any", q: str = ""
                 used.add(arc.lower())
                 try:
                     if r["source"] == "local":
-                        src = open(r["source_id"], "rb")
+                        f = open(r["source_id"], "rb")
+                        parts = iter(lambda: f.read(1 << 20), b"")
                     else:
-                        src = io.BytesIO(drive.download(r["source_id"]))
-                except OSError:
-                    continue  # file vanished since the last scan: skip it
-                with src, zf.open(arc, "w", force_zip64=True) as dst:
-                    while chunk := src.read(1 << 20):
-                        dst.write(chunk)
-                        if len(out.buf) > 8:
-                            yield out.take()
+                        f = None
+                        parts = drive.stream(r["source_id"])
+                    first = next(parts, b"")
+                except Exception:
+                    continue  # file vanished or can't be read: skip it, the rest of the ZIP still works
+                try:
+                    with zf.open(arc, "w", force_zip64=True) as dst:
+                        dst.write(first)
+                        for chunk in parts:
+                            dst.write(chunk)
+                            if len(out.buf) > 8:
+                                yield out.take()
+                finally:
+                    if f:
+                        f.close()
                 yield out.take()
         yield out.take()
 
@@ -821,4 +868,6 @@ if config.FRONTEND_DIST.exists():
         f = config.FRONTEND_DIST / path
         if path and f.is_file() and config.FRONTEND_DIST in f.resolve().parents:
             return FileResponse(f)
-        return FileResponse(config.FRONTEND_DIST / "index.html")
+        if path.startswith(("api/", "_vercel/")) or "." in path.rsplit("/", 1)[-1]:
+            raise HTTPException(404)   # a missing file (e.g. Vercel's analytics script when not on Vercel), not a page
+        return FileResponse(config.FRONTEND_DIST / "index.html", headers={"Cache-Control": "no-cache"})

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { useApp } from '../App.jsx'
 import { api, faceImg, plural, startDownload, zipUrl } from '../api.js'
@@ -16,16 +16,18 @@ export default function Person() {
   const [editing, setEditing] = useState(false)
   const [form, setForm] = useState({ name: '', relation: '' })
   const sel = useSelection()
+  const shown = useRef(0) // photos already on screen: a refresh reloads them all instead of dropping back to the first 120
+  useEffect(() => { shown.current = 0 }, [id])
 
   const load = useCallback(async () => {
     try {
       const [person, ph, fs, sg] = await Promise.all([
         api.get(`/api/people/${id}`),
-        api.get(`/api/photos?person=${id}&limit=120`),
+        api.get(`/api/photos?person=${id}&limit=${Math.max(120, shown.current)}`),
         api.get(`/api/people/${id}/faces`),
         isAdmin ? api.get(`/api/review/suggestions?person=${id}`) : Promise.resolve([]),
       ])
-      setP(person); setPhotos(ph); setFaces(fs); setSugg(sg)
+      setP(person); setPhotos(ph); setFaces(fs); setSugg(sg); shown.current = ph.items.length
     } catch { nav('/people') }
   }, [id, nav, isAdmin])
   useEffect(() => { load() }, [load, version])
@@ -47,7 +49,7 @@ export default function Person() {
       act(() => api.post(`/api/people/${id}/merge`, { into: target.person_id }), 'Merged').then(() => nav(`/people/${target.person_id}`))
   }
   const more = () => api.get(`/api/photos?person=${id}&limit=120&offset=${photos.items.length}`)
-    .then((d) => setPhotos({ total: d.total, items: [...photos.items, ...d.items] }))
+    .then((d) => { const items = [...photos.items, ...d.items]; shown.current = items.length; setPhotos({ total: d.total, items }) })
   const openFace = (f) => openPhoto([f.photo_id], 0)
 
   return (

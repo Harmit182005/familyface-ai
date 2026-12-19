@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useApp } from '../App.jsx'
 import { api, faceImg, plural, startDownload, zipUrl } from '../api.js'
@@ -18,17 +18,23 @@ export default function Photos() {
   const [loading, setLoading] = useState(true)
   const [selecting, setSelecting] = useState(false)
   const picks = useSelection()
+  const shown = useRef({ key: '', n: 0 }) // a refresh (after an edit or scan) keeps every photo already loaded on screen
 
   const set = (k, v) => { const n = new URLSearchParams(params); v ? n.set(k, v) : n.delete(k); setParams(n, { replace: true }) }
   const togglePerson = (id) => set('person', (selected.includes(id) ? selected.filter((x) => x !== id) : [...selected, id]).join(','))
 
-  const query = (offset) => {
-    const u = new URLSearchParams({ person: selected.join(','), mode, q: params.get('q') || '', filter, sort, offset, limit: PAGE })
+  const query = (offset, limit = PAGE) => {
+    const u = new URLSearchParams({ person: selected.join(','), mode, q: params.get('q') || '', filter, sort, offset, limit })
     return api.get(`/api/photos?${u}`)
   }
   useEffect(() => {
-    setLoading(true)
-    query(0).then((d) => { setData(d); setLoading(false) })
+    const key = params.toString()
+    const keep = shown.current.key === key ? shown.current.n : 0  // same filters: only a refresh
+    if (!keep) setLoading(true)
+    query(0, Math.max(PAGE, keep))
+      .then((d) => { setData(d); shown.current = { key, n: d.items.length } })
+      .catch(() => {})
+      .finally(() => setLoading(false))
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [params, version])
   useEffect(() => { const t = setTimeout(() => { if (q !== (params.get('q') || '')) set('q', q) }, 300); return () => clearTimeout(t) })
@@ -42,7 +48,11 @@ export default function Photos() {
     startDownload(zipUrl({ person: selected.join(','), mode, q: params.get('q') || '', filter, name: zipName() }))
   }
   const downloadPicked = () => startDownload(zipUrl({ ids: picks.ids().join(','), name: zipName() }))
-  const more = () => query(data.items.length).then((d) => setData({ total: d.total, items: [...data.items, ...d.items] }))
+  const more = () => query(data.items.length).then((d) => {
+    const items = [...data.items, ...d.items]
+    shown.current = { key: params.toString(), n: items.length }
+    setData({ total: d.total, items })
+  })
 
   return (
     <div className="page">

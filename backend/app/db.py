@@ -67,6 +67,9 @@ CREATE TABLE IF NOT EXISTS settings (
 );
 """
 
+# photos that can be shown: analysed now, or analysed earlier and waiting for (or failed) a re-analysis
+VISIBLE = "(status='done' OR analysed_at IS NOT NULL)"
+
 _local = threading.local()
 write_lock = threading.RLock()
 

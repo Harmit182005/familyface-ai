@@ -184,20 +184,44 @@ _rebuild_gate = threading.Semaphore(1)   # rebuilding previews loads whole photo
 
 def rebuild_cache(photo_id: int) -> bool:
     """After a restart the preview/thumbnail cache is empty. Re-create it for one photo from its source file."""
-    p = db.q1("SELECT * FROM photos WHERE id=? AND status='done'", (photo_id,))
-    if not p or is_video(p):
+    p = db.q1(f"SELECT * FROM photos WHERE id=? AND {db.VISIBLE}", (photo_id,))
+    if not p:
         return False
     with _rebuild_gate:
         if images.cache_path(photo_id, "preview").exists():
             return True   # another request just made it
         try:
-            img, _, _ = images.load(_fetch(p))
+            if is_video(p):
+                img = _video_cover(p)
+            else:
+                img, _, _ = images.load(_fetch(p))
             images.write_cache(photo_id, img)
             for f in db.q("SELECT id, x, y, w, h FROM faces WHERE photo_id=?", (photo_id,)):
                 images.save_face_crop(img, f["id"], (f["x"], f["y"], f["w"], f["h"]))
-        except Exception:
+        except Exception as e:
+            print(f"[cache] could not rebuild the preview of {p['name']}: {e}", flush=True)
             return False
     return True
+
+
+def _video_cover(p):
+    """A still picture for a video's thumbnail: Drive's own preview picture, or the middle frame of a local file."""
+    if p["source"] != "local":
+        return drive.video_preview(p["source_id"], config.PREVIEW_MAX_SIDE)[0]
+    import cv2
+    from PIL import Image
+    cap = cv2.VideoCapture(p["source_id"], cv2.CAP_FFMPEG, [cv2.CAP_PROP_N_THREADS, 1])
+    try:
+        n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
+        cap.set(cv2.CAP_PROP_POS_FRAMES, n // 2)
+        ok, bgr = cap.read()
+        if not ok:
+            raise ValueError("no frame could be read")
+        img = Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+        img.thumbnail((config.PREVIEW_MAX_SIDE, config.PREVIEW_MAX_SIDE))
+        return img
+    finally:
+        cap.release()
 
 
 def _fetch(photo) -> bytes:
@@ -303,7 +327,7 @@ def process_video(photo):
         if all(float(f["embedding"] @ k["embedding"]) < 0.5 for k, _ in kept):
             kept.append((f, fi))
     # names given earlier to this video's faces are carried over to the most similar new face
-    old = db.q("SELECT id, embedding, person_id, status FROM faces WHERE photo_id=? AND status IN ('confirmed','ignored')",
+    old = db.q("SELECT id, embedding, person_id, status FROM faces WHERE photo_id=? AND status IN ('confirmed','auto','ignored')",
                (photo["id"],))
     with db.tx() as c:
         c.execute("DELETE FROM faces WHERE photo_id=?", (photo["id"],))
@@ -336,7 +360,7 @@ def process_photo(photo):
     found = faces.analyze(images.to_bgr(img))
     # decisions a human already made on this photo (names, ignored faces, "not X") are carried over to the
     # newly detected faces that sit in the same place, so re-analysing never loses work
-    old = db.q("SELECT id, x, y, w, h, person_id, status FROM faces WHERE photo_id=? AND status IN ('confirmed','ignored')",
+    old = db.q("SELECT id, x, y, w, h, person_id, status FROM faces WHERE photo_id=? AND status IN ('confirmed','auto','ignored')",
                (photo["id"],))
     rej = {}
     for r in db.q("SELECT fr.face_id, fr.person_id FROM face_rejections fr JOIN faces f ON f.id=fr.face_id WHERE f.photo_id=?",
@@ -511,8 +535,9 @@ def _run(pending, workers, limit):
                 # a file that needed more memory than the helper may have would only fail again: skip it like a crash
                 crashes = persist.MAX_CRASHES if isinstance(e, analyser.HelperDied) else 0
                 with db.tx() as c:
-                    c.execute("UPDATE photos SET status='error', error=?, crash_count=MAX(crash_count, ?) WHERE id=?",
-                              (str(e)[:500], crashes, p["id"]))
+                    # a photo that was analysed before keeps its earlier result (and stays visible): only the error is noted
+                    c.execute("UPDATE photos SET status=CASE WHEN analysed_at IS NOT NULL THEN 'done' ELSE 'error' END, "
+                              "error=?, crash_count=MAX(crash_count, ?) WHERE id=?", (str(e)[:500], crashes, p["id"]))
             job.update(done=i, errors=errors, message=f"Analysed {p['name']}")
             persist.mark_dirty()   # progress is saved to Drive in the background, so a crash loses little
             _trim_memory()
@@ -580,6 +605,15 @@ def recognize(recluster=True):
                 order = np.argsort(-sc)
                 best = float(sc[order[0]])
                 second = float(sc[order[1]]) if len(order) > 1 else -1
+                # a face already recognised as someone stays theirs (so their photos never vanish by themselves),
+                # unless another person is now clearly the better match. A human "not X" removes it (rejections).
+                cur = person[i] if status[i] == "auto" and person[i] in pids else None
+                # (only while it still looks plausible: far below the "suggest" level it was a mistake after all)
+                if cur is not None and sc[pids.index(cur)] >= config.KEEP_AUTO_SIM:
+                    cur_sc = float(sc[pids.index(cur)])
+                    if not (pids[order[0]] != cur and best >= config.AUTO_ASSIGN_SIM and best - cur_sc >= 0.08):
+                        status[i], sim[i] = "auto", cur_sc
+                        continue
                 if best >= config.AUTO_ASSIGN_SIM and best - second >= 0.04:
                     status[i], person[i], sim[i] = "auto", pids[order[0]], best
                 elif best >= config.SUGGEST_SIM:

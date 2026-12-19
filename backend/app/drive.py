@@ -62,6 +62,42 @@ def finish_auth(state: str, authorization_response: str) -> dict:
     return user
 
 
+def bootstrap_from_env():
+    """On hosts with no disk (Render's free plan) the Google sign-in is lost with the database at every restart.
+    If FAMILYFACE_GOOGLE_TOKEN holds the token (shown to the admin on the Admin page), it is put back, so the server
+    can restore the library from the Drive backup by itself, without anyone signing in again."""
+    raw = os.environ.get("FAMILYFACE_GOOGLE_TOKEN", "").strip()
+    if not raw or db.get_setting("google_token"):
+        return
+    try:
+        tok = json.loads(raw)
+        if not tok.get("refresh_token"):
+            raise ValueError("it has no refresh_token")
+    except Exception as e:
+        print(f"[drive] FAMILYFACE_GOOGLE_TOKEN is not usable ({e}); sign in to Google from the Admin page", flush=True)
+        return
+    db.set_setting("google_token", json.dumps(tok))
+    _local.__dict__.clear()
+    try:
+        info = _service("oauth2", "v2").userinfo().get().execute()
+        db.set_setting("google_user", json.dumps({"email": info.get("email"), "name": info.get("name"),
+                                                  "picture": info.get("picture")}))
+    except Exception as e:
+        print(f"[drive] the Google token from FAMILYFACE_GOOGLE_TOKEN does not work ({e})", flush=True)
+        db.set_setting("google_token", None)
+        _local.__dict__.clear()
+
+
+def env_token() -> str | None:
+    """The value to put in FAMILYFACE_GOOGLE_TOKEN: only what is needed to get new access (no short-lived token)."""
+    raw = db.get_setting("google_token")
+    if not raw:
+        return None
+    t = json.loads(raw)
+    keep = ("refresh_token", "client_id", "client_secret", "token_uri", "scopes")
+    return json.dumps({k: t[k] for k in keep if t.get(k)}, separators=(",", ":"))
+
+
 def credentials():
     raw = db.get_setting("google_token")
     if not raw:
@@ -174,6 +210,34 @@ def download(file_id: str, max_bytes: int = 40 * 1024 * 1024) -> bytes:
     while not done:
         _, done = dl.next_chunk(num_retries=3)
     return buf.getvalue()
+
+
+def stream(file_id: str, chunk: int = 4 * 1024 * 1024):
+    """Yield a Drive file piece by piece (for viewing and downloads): any size, little memory."""
+    from googleapiclient.http import MediaIoBaseDownload
+    req = _service().files().get_media(fileId=file_id, supportsAllDrives=True)
+    buf = io.BytesIO()
+    dl = MediaIoBaseDownload(buf, req, chunksize=chunk)
+    done = False
+    while not done:
+        _, done = dl.next_chunk(num_retries=3)
+        yield buf.getvalue()
+        buf.seek(0)
+        buf.truncate()
+
+
+def open_media(file_id: str, range_header: str | None = None):
+    """Open a Drive file for streaming to the browser, passing on a Range request (needed to seek in videos and to
+    play them at all on iPhone). Returns the open `requests` response; the caller streams and closes it."""
+    from google.auth.transport.requests import AuthorizedSession
+    headers = {"Range": range_header} if range_header else {}
+    r = AuthorizedSession(credentials()).get(
+        f"https://www.googleapis.com/drive/v3/files/{file_id}?alt=media&supportsAllDrives=true",
+        headers=headers, stream=True, timeout=60)
+    if r.status_code >= 400:
+        r.close()
+        raise FileNotFoundError(f"Drive answered {r.status_code}")
+    return r
 
 
 def download_to(file_id: str, fh, max_bytes: int = 400 * 1024 * 1024):

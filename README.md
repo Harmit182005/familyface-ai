@@ -122,3 +122,12 @@ and a family password so only relatives can see the photos (`python set_admin.py
 # familyface-ai
 # familyface-ai
 # familyface-ai
+
+## Hosts that wipe the disk on restart (Render free plan)
+
+The database is backed up to `FamilyFace AI/familyface-backup.db.gz` in Google Drive. To have the server restore it
+by itself after a restart (so visitors never see an empty library), sign in to Google once, open **Admin → Stay
+connected after restarts**, copy the value and add it to your host as the environment variable
+`FAMILYFACE_GOOGLE_TOKEN`. Keep it secret: it gives access to your Drive. If you press *Disconnect*, copy the new value
+after signing in again. When a save would hold fewer photos or people than the backup, the older backup is kept as a
+dated copy in the same folder.
